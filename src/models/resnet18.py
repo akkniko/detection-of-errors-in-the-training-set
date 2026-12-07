@@ -21,7 +21,7 @@ class ResNet18WithFeatures(nn.Module):
 
         self.backbone = resnet18(weights=None)
         self.backbone.conv1 = nn.Conv2d(
-            in_channels,
+            in_channels,    
             64,
             kernel_size=3,
             stride=1,

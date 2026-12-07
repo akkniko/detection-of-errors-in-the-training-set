@@ -27,3 +27,6 @@ class SimpleCNN(nn.Module):
         if return_features:
             return logits, features
         return logits
+
+
+#resnet 18

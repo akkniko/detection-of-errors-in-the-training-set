@@ -8,7 +8,10 @@ from typing import Dict, Iterable, Tuple
 import numpy as np
 import pandas as pd
 import torch
-from sklearn.metrics import accuracy_score, average_precision_score, balanced_accuracy_score, f1_score, roc_auc_score
+from sklearn.metrics import (
+    accuracy_score, average_precision_score, balanced_accuracy_score,
+    f1_score, precision_recall_curve, roc_auc_score,
+)
 from sklearn.model_selection import StratifiedKFold
 from torch.utils.data import DataLoader, Dataset
 from torchvision import datasets, transforms
@@ -372,16 +375,38 @@ def train_fold_trajectory(
     return result
 
 
-def _ranking_metrics(scores: np.ndarray, noise_mask: np.ndarray, method: str):
+def _best_f1_threshold(labels: np.ndarray, scores: np.ndarray) -> float:
+    """Choose a binary decision threshold by maximizing F1 on validation data."""
+    y = np.asarray(labels, dtype=bool)
+    values = np.asarray(scores, dtype=float)
+    precision, recall, thresholds = precision_recall_curve(y, values)
+    if len(thresholds) == 0:
+        return float(np.median(values))
+
+    f1_values = 2.0 * precision[:-1] * recall[:-1] / (precision[:-1] + recall[:-1] + EPS)
+    best_index = int(np.nanargmax(f1_values))
+    return float(thresholds[best_index])
+
+
+def _ranking_metrics(
+    scores: np.ndarray,
+    noise_mask: np.ndarray,
+    method: str,
+    f1_threshold: float,
+):
+    """Ranking metrics plus F1 at a threshold selected on a separate validation set."""
     y = np.asarray(noise_mask, dtype=bool)
     scores = np.asarray(scores, dtype=float)
     k = max(1, int(y.sum()))
     top_ids = np.argsort(scores)[::-1][:k]
+    predictions = scores >= f1_threshold
     return {
         "Метод": method,
         "N": int(len(y)),
         "Ошибочных меток": int(y.sum()),
         "Precision@K": float(y[top_ids].mean()),
+        "F1": float(f1_score(y, predictions, zero_division=0)),
+        "F1 threshold (validation)": float(f1_threshold),
         "Average Precision": float(average_precision_score(y, scores)),
         "ROC-AUC": float(roc_auc_score(y, scores)) if len(np.unique(y)) > 1 else float("nan"),
     }
@@ -401,6 +426,7 @@ def run_resnet18_sei_cleanlab_experiment(
     batch_size: int = 128,
     learning_rate: float = 1e-3,
     require_cuda: bool = True,
+    temperature_grid: Iterable[float] | None = None,
 ):
     """Run classifier checks and a shared-fold OOF comparison of SEI and Cleanlab."""
     if get_label_quality_scores is None:
@@ -461,26 +487,44 @@ def run_resnet18_sei_cleanlab_experiment(
     num_classes = 10
     splitter = StratifiedKFold(n_splits=folds, shuffle=True, random_state=seed)
 
-    tau_grid = sorted(set(
-        [  131072.0,
-            262144.0,
-    524288.0,
-    1048576.0,
-    65536.0, 32768.0, 16384.0, 8192.0, 4096.0, 2048.0, 1024.0, 512.0,
-         256.0, 128.0, 64.0, 32.0, 16.0, 8.0, 4.0]
-        + [2.0 / (2 ** i) for i in range(8)]
-    ))
+    # По умолчанию используется сетка из текущей версии проекта.
+    # Одинаковая сетка применяется к tau прототипов и температуре T логитов.
+    if temperature_grid is None:
+        temperature_grid = sorted(set(
+            [131072.0, 262144.0, 524288.0, 1048576.0,
+             65536.0, 32768.0, 16384.0, 8192.0, 4096.0, 2048.0,
+             1024.0, 512.0, 256.0, 128.0, 64.0, 32.0, 16.0, 8.0, 4.0]
+            + [2.0 / (2 ** i) for i in range(8)]
+        ))
+    else:
+        temperature_grid = sorted({float(value) for value in temperature_grid})
+    if not temperature_grid or any(value <= 0 for value in temperature_grid):
+        raise ValueError("temperature_grid must contain positive values")
+    if 1.0 not in temperature_grid:
+        raise ValueError("temperature_grid must include 1.0 to report the untempered Softmax baseline")
+    tau_grid = temperature_grid
     embeddings = ("features", "logits")
+
+    # Validation AP для каждой температуры по каждому OOF-фолду.
+    temperature_ap_by_t: Dict[float, list] = {t: [] for t in temperature_grid}
+    temperature_val_scores_by_t: Dict[float, list] = {t: [] for t in temperature_grid}
+    temperature_oof_scores_by_t: Dict[float, np.ndarray] = {
+        t: np.full(len(y_train_clean), np.nan, dtype=np.float32) for t in temperature_grid
+    }
+
     val_ap_by_tau: Dict[str, Dict[float, list]] = {
+        emb: {tau: [] for tau in tau_grid} for emb in embeddings
+    }
+    val_scores_by_tau: Dict[str, Dict[float, list]] = {
         emb: {tau: [] for tau in tau_grid} for emb in embeddings
     }
     oof_scores_by_tau: Dict[str, Dict[float, np.ndarray]] = {
         emb: {tau: np.full(len(y_train_clean), np.nan, dtype=np.float32) for tau in tau_grid}
         for emb in embeddings
     }
-    oof_base_scores = np.full(len(y_train_clean), np.nan, dtype=np.float32)
+
+    cleanlab_val_scores_by_fold = []
     oof_cleanlab_scores = np.full(len(y_train_clean), np.nan, dtype=np.float32)
-    oof_test_probabilities = []
 
     for fold_id, (fit_ids, heldout_ids) in enumerate(
         splitter.split(np.zeros(len(y_train_noisy_np)), y_train_noisy_np), start=1
@@ -499,17 +543,34 @@ def run_resnet18_sei_cleanlab_experiment(
         )
         q_logits = trajectory["query_logits"]
 
-        # Baseline SEI directly from logits, without prototypes
-        base_probabilities = softmax_np(q_logits[:, :n_heldout].astype(np.float32))
-        oof_base_scores[heldout_ids] = sei_score(base_probabilities, y_fold_heldout)
+        q_logits_float = q_logits.astype(np.float32)
 
-        fold_oof_probabilities = softmax_np(q_logits[-1, :n_heldout].astype(np.float32))
+        # Temperature-scaled SEI directly from logits, without prototypes:
+        # p = softmax(logits / T). T=1 is the original untempered baseline.
+        for temperature in temperature_grid:
+            probabilities = softmax_np(q_logits_float / temperature)
+            heldout_scores = sei_score(probabilities[:, :n_heldout], y_fold_heldout)
+            val_scores = sei_score(probabilities[:, n_heldout:], y_val_noisy_np)
+            temperature_oof_scores_by_t[temperature][heldout_ids] = heldout_scores
+            temperature_val_scores_by_t[temperature].append(val_scores)
+            temperature_ap_by_t[temperature].append(
+                float(average_precision_score(val_mask_np, val_scores))
+            )
+
+        # Cleanlab: final-epoch OOF probabilities and observed noisy labels.
+        fold_oof_probabilities = softmax_np(q_logits_float[-1, :n_heldout])
         fold_quality = get_label_quality_scores(
             labels=y_fold_heldout,
             pred_probs=fold_oof_probabilities,
         )
         oof_cleanlab_scores[heldout_ids] = 1.0 - np.asarray(fold_quality, dtype=np.float32)
-        oof_test_probabilities.append(fold_oof_probabilities)
+
+        val_probabilities = softmax_np(q_logits_float[-1, n_heldout:])
+        val_quality = get_label_quality_scores(
+            labels=y_val_noisy_np,
+            pred_probs=val_probabilities,
+        )
+        cleanlab_val_scores_by_fold.append(1.0 - np.asarray(val_quality, dtype=np.float32))
 
         for emb in embeddings:
             query_vectors = trajectory[f"query_{emb}"]
@@ -526,6 +587,7 @@ def run_resnet18_sei_cleanlab_experiment(
                     probabilities[:, n_heldout:], y_val_noisy_np
                 )
                 oof_scores_by_tau[emb][tau][heldout_ids] = heldout_scores
+                val_scores_by_tau[emb][tau].append(val_scores)
                 val_ap = average_precision_score(val_mask_np, val_scores)
                 val_ap_by_tau[emb][tau].append(float(val_ap))
             del similarities
@@ -535,53 +597,202 @@ def run_resnet18_sei_cleanlab_experiment(
             torch.cuda.empty_cache()
         gc.collect()
 
-    if np.isnan(oof_base_scores).any() or np.isnan(oof_cleanlab_scores).any():
-        raise RuntimeError("OOF predictions are incomplete; at least one sample was not scored")
+    if any(np.isnan(scores).any() for scores in temperature_oof_scores_by_t.values()):
+        raise RuntimeError("Temperature-scaled OOF predictions are incomplete")
+    if np.isnan(oof_cleanlab_scores).any():
+        raise RuntimeError("Cleanlab OOF predictions are incomplete")
+    if any(np.isnan(scores).any() for emb in embeddings for scores in oof_scores_by_tau[emb].values()):
+        raise RuntimeError("Prototype OOF predictions are incomplete")
+
+    def _mean_fold_scores(fold_scores):
+        return np.mean(np.stack(fold_scores, axis=0), axis=0)
+
+    # Select T for the no-prototype Softmax baseline by mean validation AP.
+    temperature_mean_aps = {
+        t: float(np.mean(temperature_ap_by_t[t])) for t in temperature_grid
+    }
+    best_temperature = max(temperature_mean_aps, key=temperature_mean_aps.get)
+    # Keep T=1 as the original Softmax baseline.
+    if 1.0 not in temperature_grid:
+        raise RuntimeError("Temperature grid must include T=1 for the original Softmax baseline")
+    baseline_t1_scores = temperature_oof_scores_by_t[1.0]
+    baseline_t1_val_scores = _mean_fold_scores(temperature_val_scores_by_t[1.0])
+    baseline_t1_threshold = _best_f1_threshold(val_mask_np, baseline_t1_val_scores)
+
+    selected_temperature_scores = temperature_oof_scores_by_t[best_temperature]
+    selected_temperature_val_scores = _mean_fold_scores(
+        temperature_val_scores_by_t[best_temperature]
+    )
+    selected_temperature_threshold = _best_f1_threshold(
+        val_mask_np, selected_temperature_val_scores
+    )
+
+    cleanlab_val_scores = _mean_fold_scores(cleanlab_val_scores_by_fold)
+    cleanlab_threshold = _best_f1_threshold(val_mask_np, cleanlab_val_scores)
 
     selected_tau = {}
     result_rows = [
-        _ranking_metrics(oof_base_scores, train_mask_np, "SEI (softmax logits)"),
-        _ranking_metrics(oof_cleanlab_scores, train_mask_np, "Cleanlab"),
+        _ranking_metrics(
+            baseline_t1_scores, train_mask_np,
+            "SEI (Softmax logits, T=1)", baseline_t1_threshold,
+        ),
+        _ranking_metrics(
+            selected_temperature_scores, train_mask_np,
+            f"SEI (Softmax logits, tuned T={best_temperature:g})",
+            selected_temperature_threshold,
+        ),
+        _ranking_metrics(
+            oof_cleanlab_scores, train_mask_np, "Cleanlab", cleanlab_threshold,
+        ),
     ]
+
+    # Summaries for every temperature: empirical E[Validation AP] and variance
+    # are estimated from the AP values obtained on the individual OOF folds.
+    temperature_rows = []
+    temperature_optima_rows = []
+
+    tuning_groups = {
+        "SEI (Softmax logits)": temperature_ap_by_t,
+        "SEI prototypes [features]": val_ap_by_tau["features"],
+        "SEI prototypes [logits]": val_ap_by_tau["logits"],
+    }
+
+    for method_name, fold_ap_by_temperature in tuning_groups.items():
+        mean_ap_by_temperature = {
+            t: float(np.mean(fold_ap_by_temperature[t])) for t in temperature_grid
+        }
+        selected_t = max(mean_ap_by_temperature, key=mean_ap_by_temperature.get)
+        per_fold_best_temperatures = [
+            max(temperature_grid, key=lambda t: fold_ap_by_temperature[t][fold_index])
+            for fold_index in range(folds)
+        ]
+
+        for t in temperature_grid:
+            fold_values = np.asarray(fold_ap_by_temperature[t], dtype=float)
+            row = {
+                "Dataset": name,
+                "Method": method_name,
+                "Temperature": float(t),
+                "Expected validation AP (mean across folds)": float(np.mean(fold_values)),
+                "Validation AP variance across folds": float(np.var(fold_values, ddof=1)) if len(fold_values) > 1 else 0.0,
+                "Validation AP std across folds": float(np.std(fold_values, ddof=1)) if len(fold_values) > 1 else 0.0,
+            }
+            for fold_index, value in enumerate(fold_values, start=1):
+                row[f"Fold {fold_index} AP"] = float(value)
+            temperature_rows.append(row)
+
+        selected_fold_aps = np.asarray(fold_ap_by_temperature[selected_t], dtype=float)
+        best_t_values = np.asarray(per_fold_best_temperatures, dtype=float)
+        temperature_optima_rows.append({
+            "Dataset": name,
+            "Method": method_name,
+            "Selected temperature (max mean AP)": float(selected_t),
+            "Best temperature per fold": "; ".join(f"{v:g}" for v in per_fold_best_temperatures),
+            "Expected best temperature across folds": float(np.mean(best_t_values)),
+            "Variance of best temperature across folds": float(np.var(best_t_values, ddof=1)) if len(best_t_values) > 1 else 0.0,
+            "Geometric mean of best temperature": float(np.exp(np.mean(np.log(best_t_values)))),
+            "Expected validation AP at selected temperature": float(np.mean(selected_fold_aps)),
+            "Validation AP variance at selected temperature": float(np.var(selected_fold_aps, ddof=1)) if len(selected_fold_aps) > 1 else 0.0,
+            "Selected temperature is at grid boundary": bool(selected_t in (temperature_grid[0], temperature_grid[-1])),
+        })
+
+    temperature_summary_df = pd.DataFrame(temperature_rows)
+    temperature_optima_df = pd.DataFrame(temperature_optima_rows)
+
     tuning_rows = []
     for emb in embeddings:
         mean_aps = {tau: float(np.mean(val_ap_by_tau[emb][tau])) for tau in tau_grid}
         best_tau = max(mean_aps, key=mean_aps.get)
         selected_tau[emb] = best_tau
         selected_scores = oof_scores_by_tau[emb][best_tau]
+        selected_val_scores = _mean_fold_scores(val_scores_by_tau[emb][best_tau])
+        selected_threshold = _best_f1_threshold(val_mask_np, selected_val_scores)
         result_rows.append(
-            _ranking_metrics(selected_scores, train_mask_np, f"SEI prototypes [{emb}]")
+            _ranking_metrics(
+                selected_scores, train_mask_np,
+                f"SEI prototypes [{emb}] (tau={best_tau:g})",
+                selected_threshold,
+            )
         )
+        print(f"Selected tau for {emb}: {best_tau} (validation AP={mean_aps[best_tau]:.4f})")
         for tau in tau_grid:
             tuning_rows.append({
                 "Dataset": name,
                 "Embedding": emb,
                 "tau": tau,
                 "Validation AP mean across folds": mean_aps[tau],
+                "Validation AP variance across folds": float(np.var(val_ap_by_tau[emb][tau], ddof=1)) if len(val_ap_by_tau[emb][tau]) > 1 else 0.0,
             })
-        print(f"Selected tau for {emb}: {best_tau} (validation AP={mean_aps[best_tau]:.4f})")
 
     results_df = pd.DataFrame(result_rows).sort_values("Average Precision", ascending=False)
-    tuning_df = pd.DataFrame(tuning_rows)
-    results_path = output_dir / f"{name.lower()}_resnet18_sei_cleanlab_noise{noise_rate:.2f}_seed{seed}.csv"
-    tuning_path = output_dir / f"{name.lower()}_resnet18_tau_tuning_noise{noise_rate:.2f}_seed{seed}.csv"
-    results_df.to_csv(results_path, index=False)
-    tuning_df.to_csv(tuning_path, index=False)
+    tau_tuning_df = pd.DataFrame(tuning_rows)
 
+    # The validation score for a held-out validation object is averaged over
+    # the three independently trained fold models before selecting F1 threshold.
+    # The temperature plot shows expected AP (mean over folds) with +/- one SD.
+    import matplotlib.pyplot as plt
+
+    plot_path = output_dir / f"{name.lower()}_resnet18_temperature_analysis_noise{noise_rate:.2f}_seed{seed}.png"
+    fig, ax = plt.subplots(figsize=(10, 6))
+    plot_specs = [
+        ("SEI (Softmax logits)", temperature_ap_by_t, best_temperature),
+        ("SEI prototypes [features]", val_ap_by_tau["features"], selected_tau["features"]),
+        ("SEI prototypes [logits]", val_ap_by_tau["logits"], selected_tau["logits"]),
+    ]
+    for label, grouped_values, selected_value in plot_specs:
+        xs = np.asarray(temperature_grid, dtype=float)
+        means = np.asarray([np.mean(grouped_values[t]) for t in temperature_grid], dtype=float)
+        stds = np.asarray([
+            np.std(grouped_values[t], ddof=1) if len(grouped_values[t]) > 1 else 0.0
+            for t in temperature_grid
+        ], dtype=float)
+        order = np.argsort(xs)
+        xs, means, stds = xs[order], means[order], stds[order]
+        ax.plot(xs, means, marker="o", markersize=3, label=label)
+        ax.fill_between(xs, means - stds, means + stds, alpha=0.15)
+        ax.axvline(selected_value, linestyle="--", alpha=0.25)
+    ax.set_xscale("log")
+    ax.set_xlabel("Temperature T / prototype tau (log scale)")
+    ax.set_ylabel("Validation Average Precision")
+    ax.set_title(f"Temperature analysis: {name}, noise={noise_rate:.0%}")
+    ax.grid(True, which="both", alpha=0.25)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(plot_path, dpi=180)
+    plt.close(fig)
+
+    temperature_path = output_dir / f"{name.lower()}_resnet18_temperature_tuning_noise{noise_rate:.2f}_seed{seed}.csv"
+    temperature_optima_path = output_dir / f"{name.lower()}_resnet18_temperature_optima_noise{noise_rate:.2f}_seed{seed}.csv"
+    tau_path = output_dir / f"{name.lower()}_resnet18_tau_tuning_noise{noise_rate:.2f}_seed{seed}.csv"
+    temperature_summary_df.to_csv(temperature_path, index=False)
+    temperature_optima_df.to_csv(temperature_optima_path, index=False)
+    tau_tuning_df.to_csv(tau_path, index=False)
+
+    print("\nТемпературный анализ (E[AP] и Var(AP) по фолдам):")
+    print(temperature_optima_df.round(6).to_string(index=False))
     print("\nOOF-сравнение SEI и Cleanlab на одних и тех же 5 000 объектах:")
     print(results_df.round(4).to_string(index=False))
+
+    results_path = output_dir / f"{name.lower()}_resnet18_sei_cleanlab_noise{noise_rate:.2f}_seed{seed}.csv"
+    results_df.to_csv(results_path, index=False)
 
     return {
         "dataset": name,
         "classifier_quality": quality_df,
         "detection_results": results_df,
-        "tau_tuning": tuning_df,
+        "tau_tuning": tau_tuning_df,
+        "temperature_analysis": temperature_summary_df,
+        "temperature_optima": temperature_optima_df,
         "selected_tau": selected_tau,
+        "selected_temperature": best_temperature,
         "train_noise_mask": train_mask_np,
         "val_noise_mask": val_mask_np,
         "paths": {
             "classifier_quality": quality_path,
             "detection_results": results_path,
-            "tau_tuning": tuning_path,
+            "tau_tuning": tau_path,
+            "temperature_analysis": temperature_path,
+            "temperature_optima": temperature_optima_path,
+            "temperature_plot": plot_path,
         },
     }
